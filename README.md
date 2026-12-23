@@ -17,11 +17,10 @@ providers:
         name: "gemini-4-neon @ anyrouter (native) [INF]"
 ```
 
-Load the extension from `~/.omp/agent/config.yml`:
+Install it with omp (no config edit or local checkout needed):
 
-```yaml
-extensions:
-  - C:/projects/_llm/anyrouter-helper
+```sh
+omp install https://github.com/vadash/anyrouter-helper
 ```
 
 ## Configuration
