@@ -47,7 +47,7 @@ function fixture(reply?: (request: Request, attempt: number) => Response | Promi
 		emit("session_start");
 		emit("agent_start");
 		cleanups.push(() => emit("session_shutdown"));
-		return { emit, statuses };
+		return { emit, statuses, ctx };
 	}
 	// Keep the routing id independent of message text, as omp does.
 	const id = crypto.randomUUID();
@@ -71,6 +71,38 @@ function success() {
 		"data: [DONE]\n\n",
 	].join(""), { headers: { "content-type": "text/event-stream" } });
 }
+
+describe("retry visibility", () => {
+	test("shows the failure, next retry and stop action, then clears on recovery", async () => {
+		const f = fixture();
+		const notices: string[] = [];
+		expect((await f.stream({ onProviderRetry: retry => notices.push(retry.reason ?? "") }).result()).stopReason).toBe("stop");
+		expect(f.owner.statuses.some(text => text?.includes("retry 1 at") && text.includes("gateway unavailable") && text.includes("Escape to stop"))).toBe(true);
+		expect(f.owner.statuses.some(text => text?.includes("retry 1 requesting"))).toBe(true);
+		expect(f.owner.statuses.at(-1)).toBeUndefined();
+		expect(notices).toEqual([expect.stringContaining("gateway unavailable")]);
+	});
+
+	test("switching sessions clears pending retry status", async () => {
+		const f = fixture(() => failure());
+		const controller = new AbortController();
+		const result = f.stream({ signal: controller.signal }).result();
+		await f.retryObserved;
+		f.owner.emit("session_switch");
+		expect(f.owner.statuses.at(-1)).toBeUndefined();
+		controller.abort();
+		expect((await result).stopReason).toBe("aborted");
+	});
+
+	test("headless subagents notify observers without touching the terminal", async () => {
+		const f = fixture();
+		f.owner.ctx.hasUI = false;
+		const notices: number[] = [];
+		expect((await f.stream({ onProviderRetry: retry => { notices.push(retry.attempt); throw new Error("observer failed"); } }).result()).stopReason).toBe("stop");
+		expect(f.owner.statuses).toEqual([]);
+		expect(notices).toEqual([1]);
+	});
+});
 
 describe("conversation-only retry", () => {
 	test("main and subagent conversations recover through the last registered hook", async () => {
@@ -133,5 +165,6 @@ describe("conversation-only retry", () => {
 		controller.abort();
 		expect((await result).stopReason).toBe("aborted");
 		expect(f.records.at(-1)?.data.outcome).toBe("cancelled");
+		expect(f.owner.statuses.at(-1)).toBeUndefined();
 	});
 });

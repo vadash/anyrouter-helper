@@ -61,7 +61,12 @@ function envDelayMs(name: string, fallback: number): number {
 const BASE_DELAY_MS = envDelayMs("OMP_RETRY_BASE_DELAY_MS", 1_000);
 const MAX_DELAY_MS = envDelayMs("OMP_RETRY_MAX_DELAY_MS", 5 * 60_000);
 
-type Conversation = { active: boolean; log: ExtensionAPI["logger"]; ctx: ExtensionContext };
+type Conversation = {
+	active: boolean;
+	log: ExtensionAPI["logger"];
+	ctx: ExtensionContext;
+	statuses: Set<string>;
+};
 // Provider hooks are process-wide; the last registration must still serve other sessions.
 const conversations = new Map<string, Conversation>();
 
@@ -70,6 +75,17 @@ function conversationFor(options: StreamOptions): Conversation | undefined {
 		options.codexCompaction || options.forkEffortControls) return undefined;
 	const owner = conversations.get(options.sessionId);
 	return owner?.active ? owner : undefined;
+}
+
+function setRetryStatus(owner: Conversation, key: string, text: string | undefined): void {
+	if (!owner.ctx.hasUI || (text !== undefined && !owner.active)) return;
+	if (text === undefined) owner.statuses.delete(key);
+	else owner.statuses.add(key);
+	try {
+		owner.ctx.ui.setStatus(key, text);
+	} catch {
+		// A closing UI must not interrupt provider recovery.
+	}
 }
 
 function safeReason(error: unknown, model: Model, options: StreamOptions): string {
@@ -203,6 +219,7 @@ function retryingStream(
 		requestId: crypto.randomUUID(), sessionId: options.sessionId, requestKind: "conversation",
 		provider: model.provider, model: model.id,
 	};
+	const statusKey = `anyrouter-helper:${fields.requestId}`;
 	let attempts = 0;
 	let failures = 0;
 	let status: number | undefined;
@@ -221,6 +238,7 @@ function retryingStream(
 		},
 	};
 	const finish = (message: AssistantMessage) => {
+		setRetryStatus(owner, statusKey, undefined);
 		const outcome = message.stopReason === "aborted" ? "cancelled" : message.stopReason === "error" ? "error" : "success";
 		if (failures > 0 || outcome !== "success") owner.log.info("anyrouter-helper: request finished", {
 			...fields, outcome, attempts, elapsedMs: Date.now() - startedAt,
@@ -239,6 +257,7 @@ function retryingStream(
 			while (true) {
 				if (signal?.aborted) return finish(makeError(model, "Request was aborted", "aborted"));
 				attempts++;
+				if (failures > 0) setRetryStatus(owner, statusKey, `[INF] ${model.id}: retry ${failures} requesting; Escape to stop`);
 				status = undefined;
 				const attemptStartedAt = Date.now();
 				let failure: unknown = "Stream ended without a final result";
@@ -269,6 +288,7 @@ function retryingStream(
 							buffered.push(event);
 							continue;
 						}
+						if (!emittedContent) setRetryStatus(owner, statusKey, undefined);
 						emittedContent = true;
 						flushBuffered();
 						outer.push(event);
@@ -292,10 +312,20 @@ function retryingStream(
 				}
 				failures++;
 				const delayMs = Math.min(MAX_DELAY_MS, BASE_DELAY_MS * 2 ** Math.min(failures - 1, 20));
+				const at = Date.now();
+				const nextRetryAt = at + delayMs;
+				const reason = safeReason(failure, model, options);
 				owner.log.info("anyrouter-helper: retrying provider error", {
-					...fields, attempt: attempts, attemptMs: Date.now() - attemptStartedAt,
-					delayMs, nextRetryAt: Date.now() + delayMs, status, reason: safeReason(failure, model, options),
+					...fields, attempt: attempts, attemptMs: at - attemptStartedAt,
+					delayMs, nextRetryAt, status, reason,
 				});
+				setRetryStatus(owner, statusKey,
+					`[INF] ${model.id}: retry ${failures} at ${new Date(nextRetryAt).toLocaleTimeString()}; ${reason.slice(0, 100)}; Escape to stop`);
+				try {
+					options.onProviderRetry?.({ at, attempt: attempts, delayMs, status, reason: reason.slice(0, 200) }, model);
+				} catch {
+					// Retry observers are diagnostic, not part of the provider operation.
+				}
 				if (!(await sleepUntilRetry(delayMs, signal))) return finish(makeError(model, "Request was aborted", "aborted"));
 			}
 		} catch (error) {
@@ -312,13 +342,20 @@ function isTagged(model: Model): boolean {
 export default function anyrouterHelper(pi: ExtensionAPI) {
 	let sessionId: string | undefined;
 	const forget = () => {
-		if (sessionId) conversations.delete(sessionId);
+		if (sessionId) {
+			const owner = conversations.get(sessionId);
+			if (owner) {
+				owner.active = false;
+				for (const key of owner.statuses) setRetryStatus(owner, key, undefined);
+			}
+			conversations.delete(sessionId);
+		}
 		sessionId = undefined;
 	};
 	const remember = (ctx: ExtensionContext, active: boolean) => {
 		forget();
 		sessionId = ctx.sessionManager.getSessionId();
-		conversations.set(sessionId, { active, log: pi.logger, ctx });
+		conversations.set(sessionId, { active, log: pi.logger, ctx, statuses: new Set() });
 	};
 	pi.on("agent_start", (_event, ctx) => remember(ctx, true));
 	pi.on("agent_end", (_event, ctx) => remember(ctx, false));

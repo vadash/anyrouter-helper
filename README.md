@@ -48,6 +48,11 @@ omp install https://github.com/vadash/anyrouter-helper
   ID suffixes. Side-request parents and native-compaction controls exclude a
   request even when it shares the conversation ID. Custom provider-session IDs
   not matching an active session safely bypass infinite retry.
+- While retrying, the session footer shows the last failure, the next retry's
+  local time, and Escape to stop. It switches to “requesting” during the attempt
+  and clears when output starts, the request finishes, or the session changes.
+  Headless subagents report retries through omp's provider-retry observer instead
+  of writing into another session's terminal.
 - Retry logs include a per-request correlation ID, session, status when available,
   sanitized failure reason, attempt duration, and next retry time. Recovery and
   cancellation are logged with the same ID. Credentials, URLs, and terminal
