@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, spyOn, test, vi } from "bun:test";
-import type { AssistantMessageEventStream, Context, Model, StreamOptions } from "@oh-my-pi/pi-ai";
+import type { AssistantMessageEventStream, Context, Model, ProviderRetry, StreamOptions } from "@oh-my-pi/pi-ai";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 
 process.env.OMP_RETRY_BASE_DELAY_MS = "8";
 process.env.OMP_RETRY_MAX_DELAY_MS = "20";
-process.env.OMP_RETRY_AUX_TIMEOUT_MS = "40";
+process.env.OMP_RETRY_AUX_TIMEOUT_MS = "1000";
 // Exercise module initialization after applying the test's environment overrides.
 const { default: extension } = await import("../index");
 
@@ -73,6 +73,68 @@ function success() {
 	].join(""), { headers: { "content-type": "text/event-stream" } });
 }
 
+describe("retry ownership", () => {
+	test("conversation retries own the budget instead of nesting adapter retries", async () => {
+		const f = fixture((_request, n) => n < 3 ? failure("busy", 503) : success());
+		const waits: number[] = [];
+		const notices: ProviderRetry[] = [];
+		const result = await f.stream({
+			maxHttpAttempts: 5,
+			providerRetryWait: async delay => { waits.push(delay); },
+			onProviderRetry: retry => notices.push(retry),
+		}).result();
+		expect(result.stopReason).toBe("stop");
+		expect(f.requests).toBe(3);
+		expect(notices.map(({ attempt, maxAttempts }) => ({ attempt, maxAttempts }))).toEqual([
+			{ attempt: 1, maxAttempts: undefined }, { attempt: 2, maxAttempts: undefined },
+		]);
+		expect(waits).toEqual(notices.map(retry => retry.delayMs));
+	});
+
+	test("auxiliary requests keep the caller's bounded native retries", async () => {
+		const f = fixture(() => failure("busy", 503));
+		const notices: { maxAttempts?: number }[] = [];
+		const result = await f.stream({ sessionId: undefined, maxHttpAttempts: 2,
+			providerRetryWait: async () => {}, onProviderRetry: retry => notices.push(retry),
+		}).result();
+		expect(result.stopReason).toBe("error");
+		expect(f.requests).toBe(2);
+		expect(notices.map(retry => retry.maxAttempts)).toEqual([2]);
+		expect(f.records.filter(r => r.message.includes("retrying"))).toEqual([]);
+	});
+
+	test("a probe's one-attempt budget is not expanded", async () => {
+		const f = fixture(() => failure("busy", 503));
+		const result = await f.stream({ sessionId: undefined, maxHttpAttempts: 1, maxRetryDelayMs: 0 }).result();
+		expect(result.stopReason).toBe("error");
+		expect(f.requests).toBe(1);
+	});
+
+	test("cancellation during the caller's retry wait stays aborted", async () => {
+		const f = fixture(() => failure());
+		const controller = new AbortController();
+		const result = await f.stream({ signal: controller.signal, providerRetryWait: async (_delay, signal) => {
+			controller.abort();
+			signal?.throwIfAborted();
+		} }).result();
+		expect(result.stopReason).toBe("aborted");
+		expect(f.requests).toBe(1);
+	});
+
+	test("a failure after visible content is returned without replay", async () => {
+		const f = fixture(() => new Response([
+			'data: {"id":"partial","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"Partial"},"finish_reason":null}]}\n\n',
+			'data: {"error":{"message":"stream broke","type":"api_error"}}\n\n',
+		].join(""), { headers: { "content-type": "text/event-stream" } }));
+		const stream = f.stream();
+		const visible: string[] = [];
+		for await (const event of stream) if (event.type === "text_delta") visible.push(event.delta);
+		expect((await stream.result()).stopReason).toBe("error");
+		expect(visible.join("")).toBe("Partial");
+		expect(f.requests).toBe(1);
+	});
+});
+
 describe("auxiliary deadlines", () => {
 	test("a hung side request returns timeout error so its caller can fall back", async () => {
 		const requested = Promise.withResolvers<void>();
@@ -81,7 +143,7 @@ describe("auxiliary deadlines", () => {
 		cleanups.push(() => vi.useRealTimers());
 		const result = f.stream({ sessionId: `${f.id}:side:handoff`, parentSessionId: f.id }).result();
 		await requested.promise;
-		vi.advanceTimersByTime(40);
+		vi.advanceTimersByTime(1000);
 		const message = await result;
 		expect(message.stopReason).toBe("error");
 		expect(message.errorMessage).toContain("Auxiliary request timed out");
@@ -116,7 +178,7 @@ describe("auxiliary deadlines", () => {
 		cleanups.push(() => vi.useRealTimers());
 		const result = f.stream().result();
 		await requested.promise;
-		vi.advanceTimersByTime(80);
+		vi.advanceTimersByTime(1500);
 		response.resolve(success());
 		expect((await result).stopReason).toBe("stop");
 	});
@@ -129,7 +191,7 @@ describe("auxiliary deadlines", () => {
 		cleanups.push(() => vi.useRealTimers());
 		const stream = f.stream({ parentSessionId: f.id });
 		for await (const event of stream) {
-			if (event.type === "text_delta") { vi.advanceTimersByTime(40); break; }
+			if (event.type === "text_delta") { vi.advanceTimersByTime(1000); break; }
 		}
 		const result = await stream.result();
 		expect(result.stopReason).toBe("error");

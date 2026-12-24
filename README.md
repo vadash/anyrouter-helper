@@ -45,8 +45,15 @@ omp install https://github.com/vadash/anyrouter-helper
   effect on the next session.
 - A failure after content has been streamed is passed through so omp's own
   replay-safety/retry handling decides; replaying there would duplicate output.
-- Wraps the provider's built-in API adapters, so model metadata, option
-  mapping, auth, and idle timeouts stay unchanged.
+- Uses built-in API adapters, preserving model metadata, auth, and idle timeouts.
+  For opted-in conversation requests, the extension owns transient retries and
+  sets `maxHttpAttempts: 1` to avoid nested HTTP retry budgets in adapters that
+  support it (Anthropic Messages and OpenAI Chat Completions/Responses).
+  Other adapters may retain internal recovery behavior.
+- Auxiliary requests keep the caller's native HTTP budget and retry callbacks.
+  A one-attempt budget does **not** identify a probe: active conversation turns
+  can also use it. Probes without a conversation routing ID never enter the
+  infinite loop. Custom `providerRetryWait` hooks also govern extension waits.
 - Conversation routing uses the active session's exact ID, not prompt text or
   ID suffixes. Side-request parents and native-compaction controls exclude a
   request even when it shares the conversation ID. Custom provider-session IDs

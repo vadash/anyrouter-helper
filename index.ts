@@ -25,14 +25,14 @@
  *   OMP_RETRY_AUX_TIMEOUT_MS non-conversation request deadline (default 300000)
  */
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
-import {
-	AssistantMessageEventStream,
-	type AssistantMessage,
-	type AssistantMessageEvent,
-	type Context,
-	type Model,
-	type StreamOptions,
+import type {
+	AssistantMessage,
+	AssistantMessageEvent,
+	Context,
+	Model,
+	StreamOptions,
 } from "@oh-my-pi/pi-ai";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import {
 	streamAnthropic,
 	streamAntigravityCli,
@@ -136,7 +136,7 @@ function readIsOAuth(options: StreamOptions): boolean | undefined {
 
 /**
  * The built-in stream adapter the provider hook takes over from.
- * Each cast only narrows `Model<Api>` to the api discriminated by `model.api`.
+ * OpenRouter selects an OpenAI wire adapter while retaining its provider identity.
  */
 function baseStream(model: Model, context: Context, options: StreamOptions): AssistantMessageEventStream {
 	switch (model.api) {
@@ -157,8 +157,8 @@ function baseStream(model: Model, context: Context, options: StreamOptions): Ass
 			return streamOpenAICompletions(model as Model<"openai-completions">, context, options);
 		case "openrouter":
 			return process.env.PI_OPENROUTER_RESPONSES !== "0"
-				? streamOpenAIResponses(model as Model<"openrouter">, context, options)
-				: streamOpenAICompletions(model as Model<"openrouter">, context, options);
+				? streamOpenAIResponses(model as Model<"openai-responses">, context, options)
+				: streamOpenAICompletions(model as Model<"openai-completions">, context, options);
 		case "azure-openai-responses":
 			return streamAzureOpenAIResponses(model as Model<"azure-openai-responses">, context, options);
 		case "openai-codex-responses":
@@ -256,6 +256,8 @@ function retryingStream(
 	const fetchImpl = options.fetch ?? globalThis.fetch;
 	const requestOptions: StreamOptions = {
 		...options,
+		// This loop owns conversation retries; do not multiply the adapter's HTTP budget.
+		maxHttpAttempts: 1,
 		// Some adapters call onResponse only for successful HTTP responses.
 		fetch: async (input, init) => {
 			const response = await fetchImpl(input, init);
@@ -361,10 +363,13 @@ function retryingStream(
 				} catch {
 					// Retry observers are diagnostic, not part of the provider operation.
 				}
-				if (!(await sleepUntilRetry(delayMs, signal))) return finish(makeError(model, "Request was aborted", "aborted"));
+				if (signal?.aborted) return finish(makeError(model, "Request was aborted", "aborted"));
+				if (options.providerRetryWait) await options.providerRetryWait(delayMs, signal);
+				else if (!(await sleepUntilRetry(delayMs, signal))) return finish(makeError(model, "Request was aborted", "aborted"));
 			}
 		} catch (error) {
-			finish(makeError(model, error instanceof Error ? error.message : String(error)));
+			finish(signal?.aborted ? makeError(model, "Request was aborted", "aborted")
+				: makeError(model, error instanceof Error ? error.message : String(error)));
 		}
 	})();
 	return outer;
@@ -487,8 +492,9 @@ export default function anyrouterHelper(pi: ExtensionAPI) {
 				stream: (model: Model, context: Context, options: StreamOptions) => {
 					if (!isTagged(model)) return baseStream(model, context, options);
 					const owner = conversationFor(options);
-					return owner ? retryingStream(model, context, options, owner)
-						: auxiliaryStream(model, context, options, pi.logger);
+					if (owner) return retryingStream(model, context, options, owner);
+					const auxiliaryOwner = conversations.get(options.parentSessionId ?? options.sessionId ?? "");
+					return auxiliaryStream(model, context, options, auxiliaryOwner?.log ?? pi.logger);
 				},
 			});
 		}
