@@ -22,6 +22,7 @@
  *   OMP_RETRY_TAG             tag to look for in model names (default "[INF]")
  *   OMP_RETRY_BASE_DELAY_MS   first retry ceiling (default 1000)
  *   OMP_RETRY_MAX_DELAY_MS    backoff ceiling (default 300000 = 5 minutes)
+ *   OMP_RETRY_AUX_TIMEOUT_MS non-conversation request deadline (default 300000)
  */
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import {
@@ -60,6 +61,7 @@ function envDelayMs(name: string, fallback: number): number {
 
 const BASE_DELAY_MS = envDelayMs("OMP_RETRY_BASE_DELAY_MS", 1_000);
 const MAX_DELAY_MS = envDelayMs("OMP_RETRY_MAX_DELAY_MS", 5 * 60_000);
+const AUX_TIMEOUT_MS = Math.min(envDelayMs("OMP_RETRY_AUX_TIMEOUT_MS", 5 * 60_000), 2_147_483_647);
 
 type Conversation = {
 	active: boolean;
@@ -368,6 +370,67 @@ function retryingStream(
 	return outer;
 }
 
+function auxiliaryStream(
+	model: Model,
+	context: Context,
+	options: StreamOptions,
+	log: ExtensionAPI["logger"],
+): AssistantMessageEventStream {
+	const outer = new AssistantMessageEventStream();
+	const deadline = new AbortController();
+	const signal = options.signal ? AbortSignal.any([options.signal, deadline.signal]) : deadline.signal;
+	const startedAt = Date.now();
+	let finished = false;
+	let partial: AssistantMessage | undefined;
+	const finish = (message: AssistantMessage) => {
+		if (finished) return;
+		finished = true;
+		clearTimeout(timer);
+		signal.removeEventListener("abort", onAbort);
+		if (message.stopReason === "error" || message.stopReason === "aborted") {
+			log.info("anyrouter-helper: auxiliary request finished", {
+				requestId: crypto.randomUUID(), sessionId: options.sessionId, requestKind: "auxiliary",
+				provider: model.provider, model: model.id, elapsedMs: Date.now() - startedAt,
+				outcome: options.signal?.aborted ? "cancelled" : deadline.signal.aborted ? "timeout" : "error",
+				reason: safeReason(message.errorMessage, model, options),
+			});
+			outer.push({ type: "error", reason: message.stopReason, error: message });
+		} else {
+			outer.push({ type: "done", reason: message.stopReason, message });
+		}
+		outer.end(message);
+	};
+	const onAbort = () => {
+		const cancelled = options.signal?.aborted;
+		const message = makeError(model,
+			cancelled ? "Request was aborted" : `Auxiliary request timed out after ${AUX_TIMEOUT_MS}ms (OMP_RETRY_AUX_TIMEOUT_MS)`,
+			cancelled ? "aborted" : "error");
+		finish(partial ? { ...partial, stopReason: message.stopReason, errorMessage: message.errorMessage } : message);
+	};
+	const timer = setTimeout(() => deadline.abort(), AUX_TIMEOUT_MS);
+	signal.addEventListener("abort", onAbort, { once: true });
+	if (signal.aborted) {
+		onAbort();
+		return outer;
+	}
+	void (async () => {
+		try {
+			const inner = baseStream(model, context, { ...options, signal });
+			for await (const event of inner) {
+				if (finished) return;
+				if (event.type === "error") return finish(event.error);
+				if (event.type === "done") return finish(event.message);
+				partial = event.partial;
+				outer.push(event);
+			}
+			if (!finished) finish(await inner.result());
+		} catch (error) {
+			if (!finished) finish(makeError(model, error instanceof Error ? error.message : String(error)));
+		}
+	})();
+	return outer;
+}
+
 function isTagged(model: Model): boolean {
 	return typeof model.name === "string" && model.name.includes(RETRY_TAG);
 }
@@ -422,9 +485,10 @@ export default function anyrouterHelper(pi: ExtensionAPI) {
 		for (const provider of providers) {
 			pi.registerProvider(provider, {
 				stream: (model: Model, context: Context, options: StreamOptions) => {
-					const owner = isTagged(model) ? conversationFor(options) : undefined;
-					if (owner) return retryingStream(model, context, options, owner);
-					return baseStream(model, context, options);
+					if (!isTagged(model)) return baseStream(model, context, options);
+					const owner = conversationFor(options);
+					return owner ? retryingStream(model, context, options, owner)
+						: auxiliaryStream(model, context, options, pi.logger);
 				},
 			});
 		}

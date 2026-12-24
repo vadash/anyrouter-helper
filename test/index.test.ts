@@ -1,9 +1,10 @@
-import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test, vi } from "bun:test";
 import type { AssistantMessageEventStream, Context, Model, StreamOptions } from "@oh-my-pi/pi-ai";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 
 process.env.OMP_RETRY_BASE_DELAY_MS = "8";
 process.env.OMP_RETRY_MAX_DELAY_MS = "20";
+process.env.OMP_RETRY_AUX_TIMEOUT_MS = "40";
 // Exercise module initialization after applying the test's environment overrides.
 const { default: extension } = await import("../index");
 
@@ -71,6 +72,71 @@ function success() {
 		"data: [DONE]\n\n",
 	].join(""), { headers: { "content-type": "text/event-stream" } });
 }
+
+describe("auxiliary deadlines", () => {
+	test("a hung side request returns timeout error so its caller can fall back", async () => {
+		const requested = Promise.withResolvers<void>();
+		const f = fixture(() => { requested.resolve(); return new Promise<Response>(() => {}); });
+		vi.useFakeTimers();
+		cleanups.push(() => vi.useRealTimers());
+		const result = f.stream({ sessionId: `${f.id}:side:handoff`, parentSessionId: f.id }).result();
+		await requested.promise;
+		vi.advanceTimersByTime(40);
+		const message = await result;
+		expect(message.stopReason).toBe("error");
+		expect(message.errorMessage).toContain("Auxiliary request timed out");
+		expect(f.records.at(-1)?.data.outcome).toBe("timeout");
+		expect(f.requests).toBe(1);
+	});
+
+	test("earlier caller cancellation stays cancellation", async () => {
+		const requested = Promise.withResolvers<void>();
+		const f = fixture(() => { requested.resolve(); return new Promise<Response>(() => {}); });
+		const controller = new AbortController();
+		const result = f.stream({ sessionId: undefined, signal: controller.signal }).result();
+		await requested.promise;
+		controller.abort();
+		expect((await result).stopReason).toBe("aborted");
+		expect(f.records.at(-1)?.data.outcome).toBe("cancelled");
+	});
+
+	test("an already cancelled side request sends no HTTP request", async () => {
+		const f = fixture();
+		const controller = new AbortController();
+		controller.abort();
+		expect((await f.stream({ sessionId: undefined, signal: controller.signal }).result()).stopReason).toBe("aborted");
+		expect(f.requests).toBe(0);
+	});
+
+	test("foreground conversations have no auxiliary deadline", async () => {
+		const requested = Promise.withResolvers<void>();
+		const response = Promise.withResolvers<Response>();
+		const f = fixture(() => { requested.resolve(); return response.promise; });
+		vi.useFakeTimers();
+		cleanups.push(() => vi.useRealTimers());
+		const result = f.stream().result();
+		await requested.promise;
+		vi.advanceTimersByTime(80);
+		response.resolve(success());
+		expect((await result).stopReason).toBe("stop");
+	});
+
+	test("deadline after visible content preserves the partial reply without replay", async () => {
+		const f = fixture(() => new Response(new ReadableStream({ start(controller) {
+			controller.enqueue(new TextEncoder().encode('data: {"id":"partial","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"Partial"},"finish_reason":null}]}\n\n'));
+		} }), { headers: { "content-type": "text/event-stream" } }));
+		vi.useFakeTimers();
+		cleanups.push(() => vi.useRealTimers());
+		const stream = f.stream({ parentSessionId: f.id });
+		for await (const event of stream) {
+			if (event.type === "text_delta") { vi.advanceTimersByTime(40); break; }
+		}
+		const result = await stream.result();
+		expect(result.stopReason).toBe("error");
+		expect(result.content).toContainEqual(expect.objectContaining({ type: "text", text: "Partial" }));
+		expect(f.requests).toBe(1);
+	});
+});
 
 describe("retry timing", () => {
 	for (const [label, headers, expected] of [

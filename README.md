@@ -5,7 +5,8 @@ contains `[INF]` retry provider errors forever before response content starts.
 The backoff ceiling starts at 1s, doubles, and caps at 5 minutes. Each wait is
 randomized between half that ceiling and the ceiling. Escape aborts the wait/retry.
 Compaction, side requests, probes, idle sessions, and unrecognized routing IDs
-retain normal provider behavior instead of receiving infinite retries.
+retain normal provider retries, with a finite request deadline instead of
+receiving infinite retries. Untagged models are unchanged.
 
 ## Usage
 
@@ -32,6 +33,7 @@ omp install https://github.com/vadash/anyrouter-helper
 | `OMP_RETRY_TAG` | `[INF]` | Substring a model's display name must contain to get infinite retry |
 | `OMP_RETRY_BASE_DELAY_MS` | `1000` | First retry ceiling; doubles per consecutive failure |
 | `OMP_RETRY_MAX_DELAY_MS` | `300000` | Local backoff ceiling (5 minutes) |
+| `OMP_RETRY_AUX_TIMEOUT_MS` | `300000` | Wall-clock limit for each tagged non-conversation request, including provider retries |
 
 ## Notes
 
@@ -49,6 +51,12 @@ omp install https://github.com/vadash/anyrouter-helper
   ID suffixes. Side-request parents and native-compaction controls exclude a
   request even when it shares the conversation ID. Custom provider-session IDs
   not matching an active session safely bypass infinite retry.
+- The auxiliary deadline applies to compaction, side requests, probes, and
+  unrecognized routing IDs on tagged models. Expiry aborts the transport and
+  returns a timeout **error**, allowing omp's maintenance fallback to run.
+  Earlier caller cancellation remains cancellation. The deadline is per provider
+  stream, not a budget across all of omp's fallback methods. Positive timeout
+  values are capped at the platform timer limit; zero/invalid values use the default.
 - Valid `retry-after-ms` and `Retry-After` headers (seconds or HTTP dates) set a
   minimum wait, even beyond the local backoff ceiling. Invalid values are ignored;
   expired dates do not shorten the local backoff. Long waits remain cancellable.
