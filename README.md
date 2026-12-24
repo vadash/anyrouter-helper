@@ -26,6 +26,12 @@ Install it with omp (no config edit or local checkout needed):
 omp install https://github.com/vadash/anyrouter-helper
 ```
 
+## Update
+
+```sh
+omp plugin upgrade anyrouter-helper
+```
+
 ## Configuration
 
 | Env var | Default | Meaning |
