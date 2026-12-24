@@ -1,9 +1,10 @@
 # anyrouter-helper
 
-omp extension: models whose `name` contains `[INF]` retry every provider error
-forever, with exponential backoff (1s doubling, capped at 5 minutes). Escape
-aborts the wait/retry. Works for any provider: at session start the extension
-hooks the providers that own at least one `[INF]`-tagged model.
+omp extension: active main and subagent conversation turns whose model `name`
+contains `[INF]` retry provider errors forever before response content starts.
+Backoff starts at 1s, doubles, and caps at 5 minutes. Escape aborts the wait/retry.
+Compaction, side requests, probes, idle sessions, and unrecognized routing IDs
+retain normal provider behavior instead of receiving infinite retries.
 
 ## Usage
 
@@ -43,3 +44,11 @@ omp install https://github.com/vadash/anyrouter-helper
   replay-safety/retry handling decides; replaying there would duplicate output.
 - Wraps the provider's built-in API adapters, so model metadata, option
   mapping, auth, and idle timeouts stay unchanged.
+- Conversation routing uses the active session's exact ID, not prompt text or
+  ID suffixes. Side-request parents and native-compaction controls exclude a
+  request even when it shares the conversation ID. Custom provider-session IDs
+  not matching an active session safely bypass infinite retry.
+- Retry logs include a per-request correlation ID, session, status when available,
+  sanitized failure reason, attempt duration, and next retry time. Recovery and
+  cancellation are logged with the same ID. Credentials, URLs, and terminal
+  control characters are removed from diagnostic reasons.

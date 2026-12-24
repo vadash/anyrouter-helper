@@ -1,0 +1,46 @@
+{
+  "lockfileVersion": 2,
+  "configVersion": 1,
+  "workspaces": {
+    "": {
+      "name": "anyrouter-helper",
+      "devDependencies": {
+        "@oh-my-pi/pi-ai": "19.8.14",
+        "@types/bun": "^1.5.0",
+      },
+    },
+  },
+  "packages": {
+    "@oh-my-pi/omptype": ["@oh-my-pi/omptype@19.8.14", "", {}, "sha512-EpVCrod1cNEdsd9tNDgP3ygkfxXAFc6HkwdLGQSj2viBPKwOoSCs+A/5W6WX1Is7K0PmHc45AADgzx4v9JBtrg=="],
+
+    "@oh-my-pi/pi-ai": ["@oh-my-pi/pi-ai@19.8.14", "", { "dependencies": { "@oh-my-pi/omptype": "19.8.14", "@oh-my-pi/pi-catalog": "19.8.14", "@oh-my-pi/pi-natives": "19.8.14", "@oh-my-pi/pi-utils": "19.8.14", "@oh-my-pi/pi-wire": "19.8.14" } }, "sha512-rk1jZZG2LQd6ZXQhrS5dqIVHQ2HBoC4JmJx68d0JixYOMQ281q71ng21TUMhAsgzGH/zBl6vUDASjc8FPn9oLg=="],
+
+    "@oh-my-pi/pi-catalog": ["@oh-my-pi/pi-catalog@19.8.14", "", { "dependencies": { "@oh-my-pi/omptype": "19.8.14", "@oh-my-pi/pi-utils": "19.8.14" } }, "sha512-2a4w+QgBmVpDEeVLDkLmPTICSe6sZyTmMCFzVJ4qS814Pvwl8KiFp5I+7aE83sa+jZmybcgyZ2I3jEY0Ejl+AA=="],
+
+    "@oh-my-pi/pi-natives": ["@oh-my-pi/pi-natives@19.8.14", "", { "optionalDependencies": { "@oh-my-pi/pi-natives-darwin-arm64": "19.8.14", "@oh-my-pi/pi-natives-darwin-x64": "19.8.14", "@oh-my-pi/pi-natives-linux-arm64": "19.8.14", "@oh-my-pi/pi-natives-linux-x64": "19.8.14", "@oh-my-pi/pi-natives-win32-arm64": "19.8.14", "@oh-my-pi/pi-natives-win32-x64": "19.8.14" } }, "sha512-YAsV0waYvShbxXGhYSWHc0oFJTlglNcV9VEXRH042mgnu6Tf/NP+qzERTpaYL0Zg0YMX2brDnOcZPJs8Yzu/hA=="],
+
+    "@oh-my-pi/pi-natives-darwin-arm64": ["@oh-my-pi/pi-natives-darwin-arm64@19.8.14", "", { "os": "darwin", "cpu": "arm64" }, "sha512-+g+tWU/ETLNsh9XLYCEXUoLj6+GZLMr1vcloCnfy9rfvFfaak4Sb3N6A+eUMfwCOI/ulqK4VbmCd4NYlGDG7bQ=="],
+
+    "@oh-my-pi/pi-natives-darwin-x64": ["@oh-my-pi/pi-natives-darwin-x64@19.8.14", "", { "os": "darwin", "cpu": "x64" }, "sha512-IstLfl/rITSrpMqeIEyLDeKB0WkukV53WPQE9U7v1WOvBwFyy6GjoAhPtnI0QApgkFAjIcTnIomN70IpHehpNA=="],
+
+    "@oh-my-pi/pi-natives-linux-arm64": ["@oh-my-pi/pi-natives-linux-arm64@19.8.14", "", { "os": "linux", "cpu": "arm64" }, "sha512-apTq9TO8Vmt3NguLrlPWGinGFLlOkQwEEcPmLBi6MYpD1TSakOzGq6i+Ci/03FUJuzIrg8nZthqD3v6+Vc8WZA=="],
+
+    "@oh-my-pi/pi-natives-linux-x64": ["@oh-my-pi/pi-natives-linux-x64@19.8.14", "", { "os": "linux", "cpu": "x64" }, "sha512-AErkd4FWnE+fqq8H+zJsjo37YRPKNA8OxIBH2EFd4iZlyo8UYMX3j8uc3O8dXlWdpyyHkIRjsqQ9anwbgMm7gA=="],
+
+    "@oh-my-pi/pi-natives-win32-arm64": ["@oh-my-pi/pi-natives-win32-arm64@19.8.14", "", { "os": "win32", "cpu": "arm64" }, "sha512-HywCkwxHnpf8n89MVgrMOArM+MaipDj3UujYtLvN6m0pf7/GHr+SbbXx8nGLStGuum3/K0N+VztgcAUb/fxKkA=="],
+
+    "@oh-my-pi/pi-natives-win32-x64": ["@oh-my-pi/pi-natives-win32-x64@19.8.14", "", { "os": "win32", "cpu": "x64" }, "sha512-IjqFUrpvnlZxP1ZkjjFB1qszWZejmn8IBYWPAAgS3gALkn0atYiu+nU/9dfotz6FgVnxkAjVk7cVgMdlhPx3VQ=="],
+
+    "@oh-my-pi/pi-utils": ["@oh-my-pi/pi-utils@19.8.14", "", { "dependencies": { "@oh-my-pi/omptype": "19.8.14", "@oh-my-pi/pi-natives": "19.8.14" } }, "sha512-XoUqC9bOdllDdwsMICekInjbLrwT0hbFSEjQuFI7YzelFschLAakZUpgCRfMz9MHnNfwtZvFpDLeyTT/BqFvEg=="],
+
+    "@oh-my-pi/pi-wire": ["@oh-my-pi/pi-wire@19.8.14", "", {}, "sha512-+j9uqMEhHeUVr55qEweBqyffg2Lo/9gDdQfNIiaxLO/5gVWa4O7PM1K8qQmw+8XfA6NuCWFWv12dVx817legtQ=="],
+
+    "@types/bun": ["@types/bun@1.5.0", "", { "dependencies": { "bun-types": "1.5.0" } }, "sha512-0M9ZFP/obsQnRCvch2JAtu4i4NOCs3Joij6C/vIeAnAql2Af90NZbgrFIOY/5KCZPQ0ModYyEfF6iCD95zsawQ=="],
+
+    "@types/node": ["@types/node@26.6.12", "", { "dependencies": { "undici-types": "~8.9.0" } }, "sha512-h66s0eBOU3ft10iH445vz5xkINr7pxStqYUwrKDsTPlSFX8cpr95NvPL7//EXRZSWHAS5lhQMp+sRWO5a3teXg=="],
+
+    "bun-types": ["bun-types@1.5.0", "", { "dependencies": { "@types/node": "*", "undici-types": "*" } }, "sha512-HRxf3tNMrtEtkN0nxmBQYyMGxXufB67mFDxuDqxjvBsPsl7w1sdegPZbB7m8I57YhK+wMCNQt3yaKI4NFATr6w=="],
+
+    "undici-types": ["undici-types@8.9.0", "", {}, "sha512-KTDyRTYX8sWmKXAikPHHSyc63CRPETMctyjKFupcC6OBLXT3xsN0e9aF7m+mIXutFWpUXuedtowG7iLOzp0kQg=="],
+  }
+}

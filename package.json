@@ -2,7 +2,14 @@
 	"name": "anyrouter-helper",
 	"private": true,
 	"type": "module",
+	"scripts": {
+		"test": "bun test ./test/index.test.ts"
+	},
 	"omp": {
 		"extensions": ["./index.ts"]
+	},
+	"devDependencies": {
+		"@oh-my-pi/pi-ai": "19.8.14",
+		"@types/bun": "^1.5.0"
 	}
 }

@@ -1,8 +1,9 @@
 /**
  * anyrouter-helper — omp extension
  *
- * Any model whose display `name` contains RETRY_TAG (default "[INF]") retries
- * every provider error forever, with exponential backoff capped at 5 minutes.
+ * Active main and subagent conversation requests with RETRY_TAG in their model
+ * name retry pre-content provider errors forever. Side requests retain the
+ * provider's own retry policy.
  *
  * Opt a model in by tagging its `name` in ~/.omp/agent/models.yml, e.g.
  *
@@ -22,7 +23,7 @@
  *   OMP_RETRY_BASE_DELAY_MS   first retry delay (default 1000)
  *   OMP_RETRY_MAX_DELAY_MS    backoff ceiling (default 300000 = 5 minutes)
  */
-import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import {
 	AssistantMessageEventStream,
 	type AssistantMessage,
@@ -59,6 +60,33 @@ function envDelayMs(name: string, fallback: number): number {
 
 const BASE_DELAY_MS = envDelayMs("OMP_RETRY_BASE_DELAY_MS", 1_000);
 const MAX_DELAY_MS = envDelayMs("OMP_RETRY_MAX_DELAY_MS", 5 * 60_000);
+
+type Conversation = { active: boolean; log: ExtensionAPI["logger"]; ctx: ExtensionContext };
+// Provider hooks are process-wide; the last registration must still serve other sessions.
+const conversations = new Map<string, Conversation>();
+
+function conversationFor(options: StreamOptions): Conversation | undefined {
+	if (!options.sessionId || options.parentSessionId || options.anthropicCompaction ||
+		options.codexCompaction || options.forkEffortControls) return undefined;
+	const owner = conversations.get(options.sessionId);
+	return owner?.active ? owner : undefined;
+}
+
+function safeReason(error: unknown, model: Model, options: StreamOptions): string {
+	let text = error instanceof Error ? error.message : typeof error === "string" ? error : "Provider stream failed";
+	const secrets = [options.apiKey, ...Object.values(options.headers ?? {}), ...Object.values(model.headers ?? {})];
+	for (const secret of secrets) {
+		if (typeof secret === "string" && secret.length > 0) text = text.replaceAll(secret, "<REDACTED>");
+	}
+	return text
+		.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
+		.replace(/https?:\/\/[^\s"'<>]+/gi, "<REDACTED_URL>")
+		.replace(/\bBearer\s+[^\s,"'}]+/gi, "Bearer <REDACTED>")
+		.replace(/\b(api[-_]?key|token|secret|password|authorization)["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;}]+)/gi, "$1=<REDACTED>")
+		.replace(/\b(?:sk-[\w-]+|eyJ[\w-]+\.[\w-]+\.[\w-]+)\b/g, "<REDACTED>")
+		.replace(/[\x00-\x1f\x7f-\x9f]/g, " ")
+		.slice(0, 240);
+}
 
 function makeError(model: Model, message: string, stopReason: "error" | "aborted" = "error"): AssistantMessage {
 	return {
@@ -166,141 +194,114 @@ function retryingStream(
 	model: Model,
 	context: Context,
 	options: StreamOptions,
-	log: ExtensionAPI["logger"],
+	owner: Conversation,
 ): AssistantMessageEventStream {
 	const outer = new AssistantMessageEventStream();
 	const signal = options.signal;
+	const startedAt = Date.now();
+	const fields = {
+		requestId: crypto.randomUUID(), sessionId: options.sessionId, requestKind: "conversation",
+		provider: model.provider, model: model.id,
+	};
+	let attempts = 0;
+	let failures = 0;
+	let status: number | undefined;
+	const fetchImpl = options.fetch ?? globalThis.fetch;
+	const requestOptions: StreamOptions = {
+		...options,
+		// Some adapters call onResponse only for successful HTTP responses.
+		fetch: async (input, init) => {
+			const response = await fetchImpl(input, init);
+			status = response.status;
+			return response;
+		},
+		onResponse(response, responseModel, responseSignal) {
+			status = response.status;
+			return options.onResponse?.(response, responseModel, responseSignal);
+		},
+	};
+	const finish = (message: AssistantMessage) => {
+		const outcome = message.stopReason === "aborted" ? "cancelled" : message.stopReason === "error" ? "error" : "success";
+		if (failures > 0 || outcome !== "success") owner.log.info("anyrouter-helper: request finished", {
+			...fields, outcome, attempts, elapsedMs: Date.now() - startedAt,
+			...(message.errorMessage ? { reason: safeReason(message.errorMessage, model, options) } : {}),
+		});
+		if (message.stopReason === "error" || message.stopReason === "aborted") {
+			outer.push({ type: "error", reason: message.stopReason, error: message });
+		} else {
+			outer.push({ type: "done", reason: message.stopReason, message });
+		}
+		outer.end(message);
+	};
 
 	void (async () => {
-		let failures = 0;
-		const emitAborted = () => {
-			const message = makeError(model, "Request was aborted", "aborted");
-			outer.push({ type: "error", reason: "aborted", error: message });
-			outer.end(message);
-		};
-		const emitTerminalError = (message: string) => {
-			const err = makeError(model, message, "error");
-			outer.push({ type: "error", reason: "error", error: err });
-			outer.end(err);
-		};
-
 		try {
 			while (true) {
-				if (signal?.aborted) return emitAborted();
-
-				let inner: AssistantMessageEventStream | undefined;
-				try {
-					inner = baseStream(model, context, options);
-				} catch (error) {
-					if (error instanceof UnsupportedApiError) return emitTerminalError(error.message);
-					inner = undefined; // synchronous transport throw: retry below
-				}
-
+				if (signal?.aborted) return finish(makeError(model, "Request was aborted", "aborted"));
+				attempts++;
+				status = undefined;
+				const attemptStartedAt = Date.now();
+				let failure: unknown = "Stream ended without a final result";
 				let emittedContent = false;
-				let retry = false;
 				const buffered: AssistantMessageEvent[] = [];
 				const flushBuffered = () => {
 					for (const event of buffered) outer.push(event);
 					buffered.length = 0;
 				};
-
-				if (inner) {
-					try {
-						for await (const event of inner) {
-							if (event.type === "error") {
-								if (event.error.stopReason === "aborted" || signal?.aborted) {
-									flushBuffered();
-									outer.push(event);
-									outer.end(event.error);
-									return;
-								}
-								if (emittedContent) {
-									// Replaying after visible output would duplicate it; leave
-									// this one to omp's own retry/replay-safety handling.
-									flushBuffered();
-									outer.push(event);
-									outer.end(event.error);
-									return;
-								}
-								retry = true;
-								break;
-							}
-							if (event.type === "start") {
-								buffered.push(event);
-								continue;
-							}
-							if (!emittedContent) {
-								emittedContent = true;
+				try {
+					const inner = baseStream(model, context, requestOptions);
+					let failed = false;
+					for await (const event of inner) {
+						if (event.type === "error") {
+							if (event.error.stopReason === "aborted" || signal?.aborted || emittedContent) {
 								flushBuffered();
+								return finish(signal?.aborted ? makeError(model, "Request was aborted", "aborted") : event.error);
 							}
-							outer.push(event);
-							if (event.type === "done") {
-								outer.end(event.message);
-								return;
-							}
+							failure = event.error.errorMessage ?? "Provider stream failed";
+							failed = true;
+							break;
 						}
-					} catch (error) {
-						if (signal?.aborted) {
+						if (event.type === "done") {
 							flushBuffered();
-							return emitAborted();
+							return finish(event.message);
 						}
-						if (emittedContent) {
-							flushBuffered();
-							return emitTerminalError(error instanceof Error ? error.message : String(error));
+						if (event.type === "start") {
+							buffered.push(event);
+							continue;
 						}
-						retry = true;
+						emittedContent = true;
+						flushBuffered();
+						outer.push(event);
 					}
-				} else {
-					retry = true;
+					if (!failed) {
+						const result = await inner.result();
+						if (result.stopReason !== "error" || emittedContent) {
+							flushBuffered();
+							return finish(result);
+						}
+						failure = result.errorMessage ?? failure;
+					}
+				} catch (error) {
+					if (signal?.aborted) return finish(makeError(model, "Request was aborted", "aborted"));
+					if (emittedContent || error instanceof UnsupportedApiError) {
+						flushBuffered();
+						return finish(makeError(model, error instanceof Error ? error.message : String(error)));
+					}
+					failure = error;
+					if (error && typeof error === "object" && "status" in error && typeof error.status === "number") status = error.status;
 				}
-
-				if (!retry) {
-					// Iteration ended without a terminal event.
-					let result: AssistantMessage | undefined;
-					try {
-						result = await inner!.result();
-					} catch (error) {
-						if (signal?.aborted) {
-							flushBuffered();
-							return emitAborted();
-						}
-						if (emittedContent) {
-							flushBuffered();
-							return emitTerminalError(error instanceof Error ? error.message : String(error));
-						}
-						retry = true;
-					}
-					if (!retry) {
-						if (
-							result &&
-							(result.stopReason === "stop" || result.stopReason === "length" || result.stopReason === "toolUse")
-						) {
-							flushBuffered();
-							outer.push({ type: "done", reason: result.stopReason, message: result });
-							outer.end(result);
-							return;
-						}
-						if (emittedContent) return emitTerminalError("Stream ended without a final result");
-						retry = true;
-					}
-				}
-
 				failures++;
 				const delayMs = Math.min(MAX_DELAY_MS, BASE_DELAY_MS * 2 ** Math.min(failures - 1, 20));
-				log.info("anyrouter-helper: retrying provider error", {
-					provider: model.provider,
-					model: model.id,
-					attempt: failures,
-					delayMs,
+				owner.log.info("anyrouter-helper: retrying provider error", {
+					...fields, attempt: attempts, attemptMs: Date.now() - attemptStartedAt,
+					delayMs, nextRetryAt: Date.now() + delayMs, status, reason: safeReason(failure, model, options),
 				});
-				const waited = await sleepUntilRetry(delayMs, signal);
-				if (!waited) return emitAborted();
+				if (!(await sleepUntilRetry(delayMs, signal))) return finish(makeError(model, "Request was aborted", "aborted"));
 			}
 		} catch (error) {
-			emitTerminalError(error instanceof Error ? error.message : String(error));
+			finish(makeError(model, error instanceof Error ? error.message : String(error)));
 		}
 	})();
-
 	return outer;
 }
 
@@ -309,7 +310,22 @@ function isTagged(model: Model): boolean {
 }
 
 export default function anyrouterHelper(pi: ExtensionAPI) {
+	let sessionId: string | undefined;
+	const forget = () => {
+		if (sessionId) conversations.delete(sessionId);
+		sessionId = undefined;
+	};
+	const remember = (ctx: ExtensionContext, active: boolean) => {
+		forget();
+		sessionId = ctx.sessionManager.getSessionId();
+		conversations.set(sessionId, { active, log: pi.logger, ctx });
+	};
+	pi.on("agent_start", (_event, ctx) => remember(ctx, true));
+	pi.on("agent_end", (_event, ctx) => remember(ctx, false));
+	pi.on("session_switch", (_event, ctx) => remember(ctx, false));
+	pi.on("session_shutdown", forget);
 	pi.on("session_start", (_event, ctx) => {
+		remember(ctx, false);
 		const models: Model[] = [];
 		const seen = new Set<Model>();
 		const collect = (candidate: Model | undefined) => {
@@ -336,7 +352,8 @@ export default function anyrouterHelper(pi: ExtensionAPI) {
 		for (const provider of providers) {
 			pi.registerProvider(provider, {
 				stream: (model: Model, context: Context, options: StreamOptions) => {
-					if (isTagged(model)) return retryingStream(model, context, options, pi.logger);
+					const owner = isTagged(model) ? conversationFor(options) : undefined;
+					if (owner) return retryingStream(model, context, options, owner);
 					return baseStream(model, context, options);
 				},
 			});
