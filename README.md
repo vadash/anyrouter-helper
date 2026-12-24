@@ -76,8 +76,12 @@ omp plugin upgrade anyrouter-helper
 - While retrying, the session footer shows the last failure, the next retry's
   local time, and Escape to stop. It switches to “requesting” during the attempt
   and clears when output starts, the request finishes, or the session changes.
+  Ending a turn, switching sessions, or shutting down cancels its outstanding
+  conversation requests. Cancellation returns promptly even if a transport or
+  custom retry wait ignores its abort signal, preserving any output already sent.
   Headless subagents report retries through omp's provider-retry observer instead
-  of writing into another session's terminal.
+  of writing into another session's terminal. Logger, UI, and retry-observer
+  failures cannot interrupt provider recovery.
 - Retry logs include a per-request correlation ID, session, status when available,
   sanitized failure reason, attempt duration, and next retry time. Recovery and
   cancellation are logged with the same ID. Credentials, URLs, and terminal
