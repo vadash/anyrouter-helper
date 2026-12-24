@@ -2,7 +2,8 @@
 
 omp extension: active main and subagent conversation turns whose model `name`
 contains `[INF]` retry provider errors forever before response content starts.
-Backoff starts at 1s, doubles, and caps at 5 minutes. Escape aborts the wait/retry.
+The backoff ceiling starts at 1s, doubles, and caps at 5 minutes. Each wait is
+randomized between half that ceiling and the ceiling. Escape aborts the wait/retry.
 Compaction, side requests, probes, idle sessions, and unrecognized routing IDs
 retain normal provider behavior instead of receiving infinite retries.
 
@@ -29,8 +30,8 @@ omp install https://github.com/vadash/anyrouter-helper
 | Env var | Default | Meaning |
 | --- | --- | --- |
 | `OMP_RETRY_TAG` | `[INF]` | Substring a model's display name must contain to get infinite retry |
-| `OMP_RETRY_BASE_DELAY_MS` | `1000` | First retry delay; doubles per consecutive failure |
-| `OMP_RETRY_MAX_DELAY_MS` | `300000` | Backoff ceiling (5 minutes) |
+| `OMP_RETRY_BASE_DELAY_MS` | `1000` | First retry ceiling; doubles per consecutive failure |
+| `OMP_RETRY_MAX_DELAY_MS` | `300000` | Local backoff ceiling (5 minutes) |
 
 ## Notes
 
@@ -48,6 +49,9 @@ omp install https://github.com/vadash/anyrouter-helper
   ID suffixes. Side-request parents and native-compaction controls exclude a
   request even when it shares the conversation ID. Custom provider-session IDs
   not matching an active session safely bypass infinite retry.
+- Valid `retry-after-ms` and `Retry-After` headers (seconds or HTTP dates) set a
+  minimum wait, even beyond the local backoff ceiling. Invalid values are ignored;
+  expired dates do not shorten the local backoff. Long waits remain cancellable.
 - While retrying, the session footer shows the last failure, the next retry's
   local time, and Escape to stop. It switches to “requesting” during the attempt
   and clears when output starts, the request finishes, or the session changes.

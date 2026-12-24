@@ -20,7 +20,7 @@
  *
  * Env overrides:
  *   OMP_RETRY_TAG             tag to look for in model names (default "[INF]")
- *   OMP_RETRY_BASE_DELAY_MS   first retry delay (default 1000)
+ *   OMP_RETRY_BASE_DELAY_MS   first retry ceiling (default 1000)
  *   OMP_RETRY_MAX_DELAY_MS    backoff ceiling (default 300000 = 5 minutes)
  */
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
@@ -186,16 +186,43 @@ function sleepUntilRetry(ms: number, signal?: AbortSignal): Promise<boolean> {
 		resolve(false);
 		return promise;
 	}
+	let remaining = ms;
+	let chunk = Math.min(remaining, 2_147_483_647);
 	const onAbort = () => {
 		clearTimeout(timer);
 		resolve(false);
 	};
-	const timer = setTimeout(() => {
-		signal?.removeEventListener("abort", onAbort);
-		resolve(true);
-	}, ms);
+	const onTimeout = () => {
+		remaining -= chunk;
+		if (remaining > 0) {
+			// Long Retry-After values must not overflow setTimeout into a 1ms retry.
+			chunk = Math.min(remaining, 2_147_483_647);
+			timer = setTimeout(onTimeout, chunk);
+		} else {
+			signal?.removeEventListener("abort", onAbort);
+			resolve(true);
+		}
+	};
+	let timer = setTimeout(onTimeout, chunk);
 	signal?.addEventListener("abort", onAbort, { once: true });
 	return promise;
+}
+
+function retryAfterMs(headers: Headers | Record<string, string>): number | undefined {
+	const get = (name: string) => {
+		if (headers instanceof Headers) return headers.get(name);
+		for (const key in headers) if (key.toLowerCase() === name) return headers[key];
+		return undefined;
+	};
+	const now = Date.now();
+	const valid = (value: number) => Number.isFinite(value) && value >= 0 && value <= 8.64e15 - now;
+	const milliseconds = get("retry-after-ms")?.trim();
+	if (milliseconds && valid(Number(milliseconds))) return Number(milliseconds);
+	const value = get("retry-after")?.trim();
+	if (!value) return undefined;
+	const seconds = Number(value);
+	const delay = Number.isFinite(seconds) ? seconds * 1000 : Math.max(0, Date.parse(value) - now);
+	return valid(delay) ? delay : undefined;
 }
 
 /**
@@ -223,6 +250,7 @@ function retryingStream(
 	let attempts = 0;
 	let failures = 0;
 	let status: number | undefined;
+	let upstreamDelayMs: number | undefined;
 	const fetchImpl = options.fetch ?? globalThis.fetch;
 	const requestOptions: StreamOptions = {
 		...options,
@@ -230,10 +258,12 @@ function retryingStream(
 		fetch: async (input, init) => {
 			const response = await fetchImpl(input, init);
 			status = response.status;
+			upstreamDelayMs = retryAfterMs(response.headers);
 			return response;
 		},
 		onResponse(response, responseModel, responseSignal) {
 			status = response.status;
+			upstreamDelayMs = retryAfterMs(response.headers);
 			return options.onResponse?.(response, responseModel, responseSignal);
 		},
 	};
@@ -259,6 +289,7 @@ function retryingStream(
 				attempts++;
 				if (failures > 0) setRetryStatus(owner, statusKey, `[INF] ${model.id}: retry ${failures} requesting; Escape to stop`);
 				status = undefined;
+				upstreamDelayMs = undefined;
 				const attemptStartedAt = Date.now();
 				let failure: unknown = "Stream ended without a final result";
 				let emittedContent = false;
@@ -311,7 +342,9 @@ function retryingStream(
 					if (error && typeof error === "object" && "status" in error && typeof error.status === "number") status = error.status;
 				}
 				failures++;
-				const delayMs = Math.min(MAX_DELAY_MS, BASE_DELAY_MS * 2 ** Math.min(failures - 1, 20));
+				const ceiling = Math.min(MAX_DELAY_MS, BASE_DELAY_MS * 2 ** Math.min(failures - 1, 20));
+				const jittered = Math.max(1, Math.floor(ceiling * (0.5 + Math.random() * 0.5)));
+				const delayMs = Math.max(jittered, upstreamDelayMs ?? 0);
 				const at = Date.now();
 				const nextRetryAt = at + delayMs;
 				const reason = safeReason(failure, model, options);

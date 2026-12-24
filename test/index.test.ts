@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import type { AssistantMessageEventStream, Context, Model, StreamOptions } from "@oh-my-pi/pi-ai";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 
@@ -71,6 +71,81 @@ function success() {
 		"data: [DONE]\n\n",
 	].join(""), { headers: { "content-type": "text/event-stream" } });
 }
+
+describe("retry timing", () => {
+	for (const [label, headers, expected] of [
+		["fractional seconds", { "Retry-After": "1.5" }, 1500],
+		["millisecond precedence", { "retry-after-ms": "350", "Retry-After": "9" }, 350],
+		["invalid milliseconds fall back", { "retry-after-ms": "invalid", "Retry-After": "2" }, 2000],
+		["long server delay beyond local ceiling", { "Retry-After": "2592000" }, 2_592_000_000],
+	] as const) {
+		test(`honors ${label} and cancels without waiting`, async () => {
+			const f = fixture(() => failure("busy", 400, headers));
+			const controller = new AbortController();
+			let delay: number | undefined;
+			const result = await f.stream({ signal: controller.signal, onProviderRetry: retry => {
+				delay = retry.delayMs;
+				controller.abort();
+			} }).result();
+			expect(result.stopReason).toBe("aborted");
+			expect(delay).toBe(expected);
+			expect(f.requests).toBe(1);
+		});
+	}
+
+	for (const value of ["invalid", "-10", "Infinity", "1e30", "", "Thu, 01 Jan 1970 00:00:00 GMT"]) {
+		test(`ignores unusable or expired Retry-After ${JSON.stringify(value)}`, async () => {
+			const f = fixture(() => failure("busy", 400, { "Retry-After": value }));
+			const controller = new AbortController();
+			let delay = 0;
+			await f.stream({ signal: controller.signal, onProviderRetry: retry => { delay = retry.delayMs; controller.abort(); } }).result();
+			expect(delay).toBeGreaterThanOrEqual(4);
+			expect(delay).toBeLessThanOrEqual(8);
+		});
+	}
+
+	test("honors an HTTP date", async () => {
+		const future = Math.ceil(Date.now() / 1000) * 1000 + 60000;
+		const f = fixture(() => failure("busy", 400, { "Retry-After": new Date(future).toUTCString() }));
+		const controller = new AbortController();
+		let notBefore = 0;
+		await f.stream({ signal: controller.signal, onProviderRetry: retry => {
+			notBefore = retry.at + retry.delayMs;
+			controller.abort();
+		} }).result();
+		expect(notBefore).toBeGreaterThanOrEqual(future);
+	});
+
+	test("jitter separates independent request waits", async () => {
+		const random = spyOn(Math, "random").mockReturnValueOnce(0).mockReturnValue(0.999999);
+		cleanups.push(() => random.mockRestore());
+		const f = fixture(() => failure());
+		const childId = crypto.randomUUID();
+		f.session(childId);
+		const delays: number[] = [];
+		await Promise.all([f.id, childId].map(sessionId => {
+			const controller = new AbortController();
+			return f.stream({ sessionId, signal: controller.signal, onProviderRetry: retry => {
+				delays.push(retry.delayMs);
+				controller.abort();
+			} }).result();
+		}));
+		expect(delays.sort((a, b) => a - b)).toEqual([4, 7]);
+	});
+
+	test("exponential growth stops at the configured ceiling", async () => {
+		const random = spyOn(Math, "random").mockReturnValue(0.999999);
+		cleanups.push(() => random.mockRestore());
+		const f = fixture(() => failure());
+		const controller = new AbortController();
+		const delays: number[] = [];
+		await f.stream({ signal: controller.signal, onProviderRetry: retry => {
+			delays.push(retry.delayMs);
+			if (delays.length === 4) controller.abort();
+		} }).result();
+		expect(delays).toEqual([7, 15, 19, 19]);
+	});
+});
 
 describe("retry visibility", () => {
 	test("shows the failure, next retry and stop action, then clears on recovery", async () => {
